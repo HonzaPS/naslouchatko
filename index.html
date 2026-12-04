@@ -81,6 +81,32 @@ header h1{font-size:28px;margin:0}
 </section>
 
 <style>
+.ear{display:grid;grid-template-columns:1fr 72px 64px 72px;align-items:center;gap:8px;margin:10px 0}
+.ear .name{font-size:22px;font-weight:700}
+.ear button{height:72px;border-radius:16px;border:3px solid var(--blue);background:#fff;color:var(--blue);font-size:42px;font-weight:700;line-height:1}
+.ear button:active{background:var(--blue-bg)}
+.ear button:disabled{border-color:var(--line);color:#9ca3af}
+.ear b{font-size:32px;text-align:center;font-variant-numeric:tabular-nums}
+.ear-hint{font-size:16px;color:var(--muted);margin:2px 0 0}
+</style>
+<section class="card">
+  <h2>Levé a pravé ucho</h2>
+  <div class="ear">
+    <span class="name">Levé</span>
+    <button data-ear="earL" data-d="-1" aria-label="Levé ucho tišeji">−</button>
+    <b id="earL-val">0</b>
+    <button data-ear="earL" data-d="1" aria-label="Levé ucho hlasitěji">+</button>
+  </div>
+  <div class="ear">
+    <span class="name">Pravé</span>
+    <button data-ear="earR" data-d="-1" aria-label="Pravé ucho tišeji">−</button>
+    <b id="earR-val">0</b>
+    <button data-ear="earR" data-d="1" aria-label="Pravé ucho hlasitěji">+</button>
+  </div>
+  <p class="ear-hint">Ucho, které slyší hůř, si přidejte. 0 = stejně jako druhé.</p>
+</section>
+
+<style>
 .places{display:grid;gap:10px}
 .places button{display:flex;align-items:center;gap:14px;height:68px;padding:0 16px;border-radius:16px;border:2px solid var(--line);background:#fff;color:var(--text);font-size:22px;font-weight:700;text-align:left}
 .places button .ico{font-size:30px;width:36px;text-align:center}
@@ -94,6 +120,7 @@ header h1{font-size:28px;margin:0}
     <button data-p="rozhovor"><span class="ico">💬</span>Rozhovor<span class="check">✓</span></button>
     <button data-p="televize"><span class="ico">📺</span>Televize<span class="check">✓</span></button>
     <button data-p="hluk"><span class="ico">🍽️</span>V hluku<span class="check">✓</span></button>
+    <button data-p="prirozene"><span class="ico">🎵</span>Přirozený zvuk<span class="check">✓</span></button>
   </div>
 </section>
 
@@ -148,11 +175,6 @@ select{width:100%;font-size:18px;padding:12px;border-radius:12px;border:2px soli
       <small>Ořízne hučení, kroky, klimatizaci.</small>
     </div>
     <div class="row">
-      <label>Vyvážení L / P <span id="v-bal"></span></label>
-      <input type="range" id="bal" min="-100" max="100" step="5">
-      <small>Posuňte zvuk k uchu, které slyší hůř.</small>
-    </div>
-    <div class="row">
       <label>Mikrofon</label>
       <select id="mic"><option value="">Mikrofon telefonu (výchozí)</option></select>
     </div>
@@ -172,14 +194,20 @@ const $ = id => document.getElementById(id);
 const AC = window.AudioContext || window.webkitAudioContext;
 
 // Situace mění jen charakter zvuku, ne hlasitost (tu si senior řídí sám)
+// Silné zvýraznění řeči a ořezané basy znějí „telefonně“, proto jsou výchozí hodnoty mírné
 const PLACES = {
-  rozhovor: {speech:8,  treble:8, hp:150, ns:false},
-  televize: {speech:6,  treble:6, hp:100, ns:false},
-  hluk:     {speech:10, treble:6, hp:300, ns:true}
+  rozhovor:  {speech:5,  treble:5, hp:100, ns:false},
+  televize:  {speech:3,  treble:4, hp:80,  ns:false},
+  hluk:      {speech:9,  treble:5, hp:250, ns:true},
+  prirozene: {speech:0,  treble:3, hp:60,  ns:false}
 };
-const DEFAULTS = {vol:4, place:"rozhovor", ...PLACES.rozhovor, bal:0, mic:""};
+const EAR_MAX = 5, EAR_STEP_DB = 2; // -5..+5, krok 2 dB
+const DEFAULTS = {vol:4, place:"rozhovor", ...PLACES.rozhovor, earL:0, earR:0, mic:""};
 let S = {...DEFAULTS};
 try { Object.assign(S, JSON.parse(localStorage.getItem("naslouchatko2") || "{}")); } catch(e) {}
+delete S.bal;
+// Zvolená situace převezme aktuální hodnoty (po aktualizaci aplikace)
+if(PLACES[S.place]) Object.assign(S, PLACES[S.place]);
 const save = () => { try { localStorage.setItem("naslouchatko2", JSON.stringify(S)); } catch(e) {} };
 const volToDb = v => 4 + v * 2; // 1 => +6 dB ... 10 => +24 dB
 
@@ -209,7 +237,8 @@ function render(){
   $("speech").value=S.speech; $("v-speech").textContent="+"+S.speech+" dB";
   $("treble").value=S.treble; $("v-treble").textContent="+"+S.treble+" dB";
   $("hp").value=S.hp; $("v-hp").textContent=S.hp+" Hz";
-  $("bal").value=S.bal; $("v-bal").textContent = S.bal==0 ? "střed" : (S.bal<0 ? "L "+(-S.bal)+" %" : "P "+S.bal+" %");
+  ["earL","earR"].forEach(k => { $(k+"-val").textContent = S[k] > 0 ? "+"+S[k] : String(S[k]).replace("-","−"); });
+  document.querySelectorAll(".ear button").forEach(b => { const v = S[b.dataset.ear] + Number(b.dataset.d); b.disabled = v < -EAR_MAX || v > EAR_MAX; });
   $("ns").checked = S.ns;
   $("ns-row").style.display = NS_SUPPORTED ? "" : "none";
   $("power").textContent = busy ? "ZAPÍNÁM…" : (running ? "VYPNOUT" : "ZAPNOUT");
@@ -226,7 +255,8 @@ function apply(){
   N.speech.gain.setTargetAtTime(S.speech, t, 0.05);
   N.treble.gain.setTargetAtTime(S.treble, t, 0.05);
   N.gain.gain.setTargetAtTime(Math.pow(10, volToDb(S.vol)/20), t, 0.05);
-  if(N.pan) N.pan.pan.setTargetAtTime(S.bal/100, t, 0.05);
+  N.L.gain.setTargetAtTime(Math.pow(10, S.earL*EAR_STEP_DB/20), t, 0.05);
+  N.R.gain.setTargetAtTime(Math.pow(10, S.earR*EAR_STEP_DB/20), t, 0.05);
 }
 
 // ---------- Mikrofon ----------
@@ -309,14 +339,18 @@ function buildGraph(){
   N.speech = new BiquadFilterNode(ctx,{type:"peaking", frequency:3000, Q:0.9});
   N.treble = new BiquadFilterNode(ctx,{type:"highshelf", frequency:4000});
   N.gain = new GainNode(ctx);
-  N.pan = ctx.createStereoPanner ? new StereoPannerNode(ctx) : null;
+  N.L = new GainNode(ctx); N.R = new GainNode(ctx);
+  N.merge = new ChannelMergerNode(ctx,{numberOfInputs:2}); // vstup 0 = levé, 1 = pravé ucho
   // Omezovač bez zpoždění (DynamicsCompressorNode má vestavěný předstih cca 6 ms)
   N.limit = new WaveShaperNode(ctx,{curve:softClipCurve(), oversample:"none"});
   N.out = new GainNode(ctx,{gain:0.9});
   inAn = new AnalyserNode(ctx,{fftSize:1024});   // zvuk z mikrofonu (před úpravami)
   outAn = new AnalyserNode(ctx,{fftSize:1024});  // zvuk do sluchátek
-  const chain=[N.hp,N.speech,N.treble,N.gain]; if(N.pan) chain.push(N.pan); chain.push(N.limit,N.out);
+  const chain=[N.hp,N.speech,N.treble,N.gain];
   for(let i=0;i<chain.length-1;i++) chain[i].connect(chain[i+1]);
+  N.gain.connect(N.L); N.gain.connect(N.R);
+  N.L.connect(N.merge, 0, 0); N.R.connect(N.merge, 0, 1);
+  N.merge.connect(N.limit); N.limit.connect(N.out);
   N.out.connect(ctx.destination); N.out.connect(outAn);
   apply();
 }
@@ -356,6 +390,7 @@ async function start(){
     health = setInterval(healthCheck, 1000);
     await keepAwake();
     if(ctx.state !== "running") msg("Zvuk se nespustil. Stiskněte VYPNOUT a pak znovu ZAPNOUT.","err");
+    else if(rate && rate <= 24000) msg("Zvuk jede v režimu telefonního hovoru (nízká kvalita). Bývá to u Bluetooth sluchátek, s kabelovými zní lépe.","tip");
   }catch(e){
     if(g !== gen) return;
     fail(e,"zapnutí");
@@ -478,6 +513,8 @@ function diag(inDb, outDb){
     "Stav: " + (busy ? "zapíná se" : running ? "zapnuto" : "vypnuto"),
     "Mikrofon: " + (tr ? (tr.label || "?") + " | " + tr.readyState + (tr.muted ? " | ZTLUMENÝ" : "") : "není"),
     "Vzorkování mikrofon/výstup: " + (st.sampleRate || "?") + " / " + (ctx ? ctx.sampleRate : "?") + " Hz",
+    st.sampleRate ? "Kvalita mikrofonu: " + (st.sampleRate <= 24000 ? "TELEFONNÍ (hovorový režim)" : "plná") : "",
+    "Uši L/P: " + S.earL + " / " + S.earR + " | situace: " + (S.place || "vlastní"),
     "Zvuk: " + (ctx ? ctx.state + " | čas " + ctx.currentTime.toFixed(1) + " s | buffer " + Math.round((ctx.baseLatency||0)*1000) + " ms" : "vypnuto"),
     running ? "Hladina vstup/výstup: " + f(inDb) + " / " + f(outDb) : "",
     "Potlačení šumu: " + (NS_SUPPORTED ? (S.ns ? "zapnuto" : "vypnuto") : "nepodporováno"),
@@ -496,8 +533,13 @@ document.querySelectorAll(".places button").forEach(b => b.addEventListener("cli
   Object.assign(S, p, {place:b.dataset.p}); render(); apply(); save();
   if(nsChanged) applyNoise();
 }));
-["speech","treble","hp","bal"].forEach(id => $(id).addEventListener("input", e => {
-  S[id] = Number(e.target.value); render(); apply(); save();
+document.querySelectorAll(".ear button").forEach(b => b.addEventListener("click", () => {
+  const k = b.dataset.ear, v = S[k] + Number(b.dataset.d);
+  if(v < -EAR_MAX || v > EAR_MAX) return;
+  S[k] = v; render(); apply(); save();
+}));
+["speech","treble","hp"].forEach(id => $(id).addEventListener("input", e => {
+  S[id] = Number(e.target.value); S.place = ""; render(); apply(); save();
 }));
 $("ns").addEventListener("change", e => { S.ns = e.target.checked; save(); applyNoise(); });
 $("mic").addEventListener("change", e => { S.mic = e.target.value; save(); switchMic(); });
