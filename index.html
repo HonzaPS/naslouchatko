@@ -106,6 +106,7 @@ header h1{font-size:28px;margin:0}
   <p>Telefon položte <b>spodní hranou</b> k tomu, kdo mluví.</p>
   <p>Hlasitost přidávejte po jednom kroku.</p>
   <p>Když se ozývá ozvěna, dejte sluchátka hlouběji do uší.</p>
+  <p>Displej nesmí zhasnout, jinak zvuk přestane. Pomocník nastaví: Nastavení => Displej a jas => Uzamčení => <b>Nikdy</b>.</p>
 </section>
 
 <style>
@@ -123,7 +124,9 @@ input[type=range]{width:100%;height:44px;accent-color:var(--blue)}
 select{width:100%;font-size:18px;padding:12px;border-radius:12px;border:2px solid var(--line);background:#fff;color:var(--text)}
 .check-row{display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:18px;font-weight:700;margin:14px 0}
 .check-row input{width:30px;height:30px;accent-color:var(--blue);flex:none}
-#reset{width:100%;height:56px;border-radius:14px;border:2px solid var(--line);background:#fff;color:var(--muted);font-size:18px;font-weight:700;margin-top:6px}
+.helper-btn{width:100%;height:56px;border-radius:14px;border:2px solid var(--line);background:#fff;color:var(--muted);font-size:18px;font-weight:700;margin-top:10px}
+.helper-note{display:block;font-size:15px;color:var(--muted);margin-top:6px}
+#diag{white-space:pre-wrap;font:14px/1.4 ui-monospace,Menlo,monospace;background:#f3f4f6;border-radius:10px;padding:10px;margin:12px 0 0;color:var(--muted);-webkit-user-select:text;user-select:text}
 .safety{font-size:15px;color:var(--muted);margin:14px 0 0}
 </style>
 <details class="card">
@@ -153,8 +156,11 @@ select{width:100%;font-size:18px;padding:12px;border-radius:12px;border:2px soli
       <label>Mikrofon</label>
       <select id="mic"><option value="">Mikrofon telefonu (výchozí)</option></select>
     </div>
-    <div class="check-row"><span>Potlačení šumu</span><input type="checkbox" id="ns"></div>
-    <button id="reset">Obnovit výchozí nastavení</button>
+    <div class="check-row" id="ns-row"><span>Potlačení šumu</span><input type="checkbox" id="ns"></div>
+    <button id="tone" class="helper-btn">🔔 Zkušební tón do sluchátek</button>
+    <small class="helper-note">Když tón slyšíte, sluchátka fungují. Když ne, zkontrolujte přepínač ztlumení na boku telefonu a hlasitost tlačítky. Při zapnutém zesilování iOS zvuk ztlumí zhruba na polovinu, hlasitost tlačítky proto přidejte.</small>
+    <pre id="diag">Diagnostika se ukáže po zapnutí.</pre>
+    <button id="reset" class="helper-btn">Obnovit výchozí nastavení</button>
     <p class="safety">Omezovač špiček chrání před náhlými ranami, ale dlouhý poslech nahlas sluch poškozuje. Bez sluchátek bude telefon pískat. Nejde o zdravotnický prostředek.</p>
   </div>
 </details>
@@ -163,6 +169,8 @@ select{width:100%;font-size:18px;padding:12px;border-radius:12px;border:2px soli
 
 <script>
 const $ = id => document.getElementById(id);
+const AC = window.AudioContext || window.webkitAudioContext;
+
 // Situace mění jen charakter zvuku, ne hlasitost (tu si senior řídí sám)
 const PLACES = {
   rozhovor: {speech:8,  treble:8, hp:150, ns:false},
@@ -175,29 +183,44 @@ try { Object.assign(S, JSON.parse(localStorage.getItem("naslouchatko2") || "{}")
 const save = () => { try { localStorage.setItem("naslouchatko2", JSON.stringify(S)); } catch(e) {} };
 const volToDb = v => 4 + v * 2; // 1 => +6 dB ... 10 => +24 dB
 
-let ctx, stream, src, N = {}, analyser, raf, wakeLock, running = false;
+// Potlačení šumu Safari na iPhonu většinou nepodporuje: pak volbu skryjeme a nic nepřepínáme
+const NS_SUPPORTED = !!(navigator.mediaDevices && navigator.mediaDevices.getSupportedConstraints &&
+                        navigator.mediaDevices.getSupportedConstraints().noiseSuppression);
 
-function msg(text, kind){ const m=$("msg"); m.textContent=text||""; m.className=text?kind:""; }
+let ctx = null, stream = null, src = null, N = {}, inAn = null, outAn = null;
+let running = false, busy = false, gen = 0, micGen = 0;
+let raf = 0, health = 0, wakeLock = null, lastError = "";
+let lastTime = -1, stuckSecs = 0, silentSecs = 0, loudSecs = 0, meterLevel = 0;
 
+// ---------- Zprávy: chyba se nikdy nepřepíše tipem ----------
+function msg(text, kind){
+  const m = $("msg");
+  if(kind === "tip" && m.className === "err" && m.textContent) return;
+  m.textContent = text || ""; m.className = text ? kind : "";
+}
+function fail(e, where){ lastError = where + ": " + (e && (e.name || "") + " " + (e.message || "")).trim(); diag(); }
+
+// ---------- Vykreslení ----------
 function render(){
   $("vol-val").textContent = S.vol;
-  $("vol-down").disabled = S.vol<=1; $("vol-up").disabled = S.vol>=10;
+  $("vol-down").disabled = S.vol <= 1; $("vol-up").disabled = S.vol >= 10;
   $("bars").innerHTML = Array.from({length:10},(_,i)=>`<i class="${i<S.vol?"on":""}"></i>`).join("");
   document.querySelectorAll(".places button").forEach(b=>b.classList.toggle("active", b.dataset.p===S.place));
   $("speech").value=S.speech; $("v-speech").textContent="+"+S.speech+" dB";
   $("treble").value=S.treble; $("v-treble").textContent="+"+S.treble+" dB";
   $("hp").value=S.hp; $("v-hp").textContent=S.hp+" Hz";
   $("bal").value=S.bal; $("v-bal").textContent = S.bal==0 ? "střed" : (S.bal<0 ? "L "+(-S.bal)+" %" : "P "+S.bal+" %");
-  $("ns").checked=S.ns;
-  $("power").textContent = running ? "VYPNOUT" : "ZAPNOUT";
+  $("ns").checked = S.ns;
+  $("ns-row").style.display = NS_SUPPORTED ? "" : "none";
+  $("power").textContent = busy ? "ZAPÍNÁM…" : (running ? "VYPNOUT" : "ZAPNOUT");
   $("power").classList.toggle("running", running);
   $("status").classList.toggle("running", running);
-  $("status-text").textContent = running ? "Zapnuto, zesiluji zvuk" : "Vypnuto";
-  $("steps").style.display = running ? "none" : "";
+  $("status-text").textContent = busy ? "Zapínám…" : (running ? "Zapnuto, zesiluji zvuk" : "Vypnuto");
+  $("steps").style.display = (running || busy) ? "none" : "";
 }
 
 function apply(){
-  if(!ctx) return;
+  if(!ctx || !N.hp) return;
   const t = ctx.currentTime;
   N.hp.frequency.setTargetAtTime(S.hp, t, 0.05);
   N.speech.gain.setTargetAtTime(S.speech, t, 0.05);
@@ -206,58 +229,70 @@ function apply(){
   if(N.pan) N.pan.pan.setTargetAtTime(S.bal/100, t, 0.05);
 }
 
+// ---------- Mikrofon ----------
+function micConstraints(){
+  const audio = {echoCancellation:false, autoGainControl:false};
+  if(NS_SUPPORTED) audio.noiseSuppression = S.ns;
+  if(S.mic) audio.deviceId = {exact:S.mic};
+  return {audio};
+}
+
+async function getMic(){
+  try { return await navigator.mediaDevices.getUserMedia(micConstraints()); }
+  catch(e){
+    // Uložený mikrofon už neexistuje => zpět na výchozí
+    if(S.mic && (e.name === "OverconstrainedError" || e.name === "NotFoundError")){
+      S.mic = ""; save();
+      return await navigator.mediaDevices.getUserMedia(micConstraints());
+    }
+    throw e;
+  }
+}
+
+function watchTrack(){
+  const tr = stream && stream.getAudioTracks()[0];
+  if(!tr) return;
+  tr.onended = () => { if(running){ stop(); msg("Mikrofon se vypnul. Stiskněte ZAPNOUT znovu.","err"); } };
+}
+
+function connectSource(){
+  if(src) { try{ src.disconnect(); }catch(e){} }
+  src = ctx.createMediaStreamSource(stream);
+  src.connect(N.hp);
+  src.connect(inAn);
+}
+
+// Přepnutí mikrofonu za chodu: nový otevřít dřív, než se starý zavře
+async function switchMic(){
+  if(!running) return;
+  const g = gen, my = ++micGen;
+  try{
+    const s = await getMic();
+    if(g !== gen || my !== micGen || !running){ s.getTracks().forEach(t=>t.stop()); return; }
+    const old = stream; stream = s; connectSource(); watchTrack();
+    if(old) old.getTracks().forEach(t=>t.stop());
+    listMics(); diag();
+  }catch(e){ fail(e,"přepnutí mikrofonu"); msg("Tento mikrofon nejde použít.","err"); }
+}
+
+async function applyNoise(){
+  if(!NS_SUPPORTED || !running || !stream) return;
+  const tr = stream.getAudioTracks()[0];
+  try{ await tr.applyConstraints({noiseSuppression:S.ns}); }catch(e){ fail(e,"potlačení šumu"); }
+  diag();
+}
+
 async function listMics(){
   try{
     const devs = (await navigator.mediaDevices.enumerateDevices()).filter(d=>d.kind==="audioinput");
-    const sel=$("mic"); sel.innerHTML='<option value="">Mikrofon telefonu (výchozí)</option>';
-    devs.forEach((d,i)=>{ if(!d.deviceId || d.deviceId==="default") return; const o=document.createElement("option"); o.value=d.deviceId; o.textContent=d.label||("Mikrofon "+(i+1)); sel.appendChild(o); });
+    const sel = $("mic"); sel.innerHTML = '<option value="">Mikrofon telefonu (výchozí)</option>';
+    devs.forEach((d,i)=>{ if(!d.deviceId || d.deviceId==="default") return;
+      const o=document.createElement("option"); o.value=d.deviceId; o.textContent=d.label||("Mikrofon "+(i+1)); sel.appendChild(o); });
     sel.value = devs.some(d=>d.deviceId===S.mic) ? S.mic : "";
   }catch(e){}
 }
 
-async function openMic(){
-  if(stream) stream.getTracks().forEach(t=>t.stop());
-  const audio = {echoCancellation:false, autoGainControl:false, noiseSuppression:S.ns, channelCount:1};
-  if(S.mic) audio.deviceId = {exact:S.mic};
-  stream = await navigator.mediaDevices.getUserMedia({audio});
-  if(src) src.disconnect();
-  src = ctx.createMediaStreamSource(stream);
-  src.connect(N.hp);
-}
-
-async function start(){
-  msg("");
-  if(!window.isSecureContext || !navigator.mediaDevices){
-    msg("Aplikace musí běžet z internetové adresy (https). Požádejte pomocníka o nastavení.","err"); return;
-  }
-  try{
-    if(navigator.audioSession){ try{ navigator.audioSession.type="play-and-record"; }catch(e){} }
-    ctx = new (window.AudioContext||window.webkitAudioContext)({latencyHint:0});
-    N.hp = new BiquadFilterNode(ctx,{type:"highpass", Q:0.7});
-    N.speech = new BiquadFilterNode(ctx,{type:"peaking", frequency:3000, Q:0.9});
-    N.treble = new BiquadFilterNode(ctx,{type:"highshelf", frequency:4000});
-    N.gain = new GainNode(ctx);
-    N.pan = ctx.createStereoPanner ? new StereoPannerNode(ctx) : null;
-    // Omezovač bez zpoždění: měkké oříznutí špiček (DynamicsCompressorNode má vestavěný předstih cca 6 ms)
-    N.limit = new WaveShaperNode(ctx,{curve:softClipCurve(), oversample:"none"});
-    N.out = new GainNode(ctx,{gain:0.9});
-    analyser = new AnalyserNode(ctx,{fftSize:512});
-    const chain=[N.hp,N.speech,N.treble,N.gain]; if(N.pan) chain.push(N.pan); chain.push(N.limit,N.out);
-    for(let i=0;i<chain.length-1;i++) chain[i].connect(chain[i+1]);
-    N.out.connect(ctx.destination); N.out.connect(analyser);
-    apply();
-    await openMic();
-    await ctx.resume();
-    running = true; render(); meter(); listMics();
-    keepAwake();
-  }catch(e){
-    stop();
-    msg(e.name==="NotAllowedError"
-      ? "Telefon nedovolil mikrofon. Stiskněte ZAPNOUT znovu a zvolte Povolit."
-      : "Nepodařilo se zapnout. Zkontrolujte sluchátka a zkuste to znovu.", "err");
-  }
-}
-
+// ---------- Zvukový řetězec ----------
 // Do -6 dB zvuk propustí beze změny, nad tím špičky plynule zaoblí, nikdy nepřekročí 0,9
 function softClipCurve(){
   const n=2048, c=new Float32Array(n), knee=0.5, ceil=0.9;
@@ -269,49 +304,213 @@ function softClipCurve(){
   return c;
 }
 
-function stop(){
-  running=false; cancelAnimationFrame(raf);
-  if(stream) stream.getTracks().forEach(t=>t.stop()); stream=null; src=null;
-  if(ctx) ctx.close().catch(()=>{}); ctx=null;
-  if(wakeLock){ wakeLock.release().catch(()=>{}); wakeLock=null; }
-  $("lvl").style.width="0"; render();
+function buildGraph(){
+  N.hp = new BiquadFilterNode(ctx,{type:"highpass", Q:0.7});
+  N.speech = new BiquadFilterNode(ctx,{type:"peaking", frequency:3000, Q:0.9});
+  N.treble = new BiquadFilterNode(ctx,{type:"highshelf", frequency:4000});
+  N.gain = new GainNode(ctx);
+  N.pan = ctx.createStereoPanner ? new StereoPannerNode(ctx) : null;
+  // Omezovač bez zpoždění (DynamicsCompressorNode má vestavěný předstih cca 6 ms)
+  N.limit = new WaveShaperNode(ctx,{curve:softClipCurve(), oversample:"none"});
+  N.out = new GainNode(ctx,{gain:0.9});
+  inAn = new AnalyserNode(ctx,{fftSize:1024});   // zvuk z mikrofonu (před úpravami)
+  outAn = new AnalyserNode(ctx,{fftSize:1024});  // zvuk do sluchátek
+  const chain=[N.hp,N.speech,N.treble,N.gain]; if(N.pan) chain.push(N.pan); chain.push(N.limit,N.out);
+  for(let i=0;i<chain.length-1;i++) chain[i].connect(chain[i+1]);
+  N.out.connect(ctx.destination); N.out.connect(outAn);
+  apply();
 }
 
+// ---------- Zapnutí / vypnutí ----------
+async function start(){
+  if(busy || running) return;
+  busy = true; const g = ++gen; lastError = "";
+  msg(""); render();
+  try{
+    if(!window.isSecureContext || !navigator.mediaDevices) throw Object.assign(new Error("not https"),{name:"InsecureContext"});
+    if(navigator.audioSession){ try{ navigator.audioSession.type = "play-and-record"; }catch(e){} }
+
+    // Odemknout zvuk ještě v rámci klepnutí (iOS to vyžaduje)
+    const unlock = new AC(); unlock.resume().catch(()=>{});
+
+    const s = await getMic();
+    if(g !== gen){ s.getTracks().forEach(t=>t.stop()); unlock.close().catch(()=>{}); return; }
+    stream = s;
+
+    // Zvuk VŽDY vytvořit znovu až po otevření mikrofonu: iOS mezitím přepne zvukový režim
+    // a starý zvuk by mohl hlásit „běží“, ale mlčet. Při zapnutém mikrofonu iOS spuštění dovolí.
+    await unlock.close().catch(()=>{});
+    const tr = stream.getAudioTracks()[0];
+    const rate = tr && tr.getSettings ? tr.getSettings().sampleRate : 0;
+    try { ctx = rate ? new AC({sampleRate:rate}) : new AC(); } catch(e) { ctx = new AC(); }
+    ctx.onstatechange = () => { if(running && ctx && ctx.state !== "running" && ctx.state !== "closed") ctx.resume().catch(()=>{}); diag(); };
+
+    buildGraph();
+    connectSource();
+    watchTrack();
+    await ctx.resume();
+    if(g !== gen) return;
+
+    running = true; lastTime = -1; stuckSecs = 0; silentSecs = 0; loudSecs = 0;
+    render(); meter(); listMics(); diag();
+    health = setInterval(healthCheck, 1000);
+    await keepAwake();
+    if(ctx.state !== "running") msg("Zvuk se nespustil. Stiskněte VYPNOUT a pak znovu ZAPNOUT.","err");
+  }catch(e){
+    if(g !== gen) return;
+    fail(e,"zapnutí");
+    stop();
+    msg(e.name==="NotAllowedError" ? "Telefon nedovolil mikrofon. Stiskněte ZAPNOUT znovu a zvolte Povolit."
+      : e.name==="InsecureContext" ? "Aplikace musí běžet z internetové adresy (https). Požádejte pomocníka o nastavení."
+      : "Nepodařilo se zapnout. Zkontrolujte sluchátka a zkuste to znovu.", "err");
+  }finally{
+    if(g === gen){ busy = false; render(); }
+  }
+}
+
+function stop(){
+  gen++; busy = false; running = false;
+  cancelAnimationFrame(raf); clearInterval(health);
+  if(stream) stream.getTracks().forEach(t=>t.stop()); stream = null;
+  if(src){ try{ src.disconnect(); }catch(e){} } src = null;
+  if(ctx){ ctx.onstatechange = null; ctx.close().catch(()=>{}); } ctx = null; N = {};
+  if(wakeLock){ wakeLock.release().catch(()=>{}); wakeLock = null; }
+  if(navigator.audioSession){ try{ navigator.audioSession.type = "auto"; }catch(e){} }
+  secMaxIn = -200; frames = 0; loudFrames = 0;
+  if($("msg").textContent.startsWith("Z mikrofonu")) msg("");
+  meterLevel = 0; $("lvl").style.width = "0"; render(); diag();
+}
+
+// ---------- Ukazatel a průběžná kontrola ----------
+function peakDb(an){
+  if(!an) return -120;
+  const buf = new Float32Array(an.fftSize); an.getFloatTimeDomainData(buf);
+  let p = 0; for(let i=0;i<buf.length;i++){ const a = Math.abs(buf[i]); if(a > p) p = a; }
+  return 20*Math.log10(p || 1e-7);
+}
+
+let secMaxIn = -200, frames = 0, loudFrames = 0;
 function meter(){
-  const buf=new Float32Array(analyser.fftSize);
-  const tick=()=>{ if(!running) return; analyser.getFloatTimeDomainData(buf);
-    let p=0; for(let i=0;i<buf.length;i++) p=Math.max(p,Math.abs(buf[i]));
-    const db=20*Math.log10(p||1e-6); $("lvl").style.width=Math.max(0,Math.min(100,(db+60)/60*100))+"%";
-    raf=requestAnimationFrame(tick); };
+  const tick = () => {
+    if(!running) return;
+    const db = peakDb(inAn), out = peakDb(outAn);
+    secMaxIn = Math.max(secMaxIn, db); frames++; if(out > -3) loudFrames++;
+    const target = Math.max(0, Math.min(100, (db + 70) / 60 * 100)); // -70 dB => 0 %, -10 dB => 100 %
+    meterLevel = target > meterLevel ? target : meterLevel * 0.9 + target * 0.1; // plynulý pokles
+    $("lvl").style.width = meterLevel.toFixed(0) + "%";
+    raf = requestAnimationFrame(tick);
+  };
   tick();
+}
+
+function healthCheck(){
+  if(!running || !ctx) return;
+  const tr = stream && stream.getAudioTracks()[0];
+  if(!tr || tr.readyState !== "live"){ stop(); msg("Mikrofon se vypnul. Stiskněte ZAPNOUT znovu.","err"); return; }
+
+  // Zvuk se musí posouvat v čase, jinak stojí (např. po zamčení displeje)
+  const t = ctx.currentTime;
+  stuckSecs = (ctx.state !== "running" || t === lastTime) ? stuckSecs + 1 : 0;
+  lastTime = t;
+  if(stuckSecs >= 3){ stop(); msg("Zvuk se zastavil. Stiskněte ZAPNOUT znovu.","err"); return; }
+
+  // Vyhodnocení za celou uplynulou vteřinu (ukazatel měří každý snímek obrazovky)
+  const inDb = secMaxIn, outDb = peakDb(outAn), haveData = frames > 0, loudShare = haveData ? loudFrames / frames : 0;
+  secMaxIn = -200; frames = 0; loudFrames = 0;
+  if(!haveData){ diag(); return; }
+
+  // Mikrofon celou vteřinu dává úplné ticho => známá chyba iOS nebo ztlumený mikrofon
+  silentSecs = (inDb < -100 || tr.muted) ? silentSecs + 1 : 0;
+  if(silentSecs === 3) msg("Z mikrofonu nejde žádný zvuk. Stiskněte VYPNOUT a pak znovu ZAPNOUT.","err");
+  if(silentSecs === 0 && $("msg").textContent.startsWith("Z mikrofonu")) msg("");
+
+  // Ochrana uší a proti pískání: většinu času moc silný výstup => ubrat hlasitost
+  loudSecs = loudShare > 0.8 ? loudSecs + 1 : 0;
+  if(loudSecs >= 3){
+    loudSecs = 0;
+    S.vol = Math.max(1, S.vol - 3); save(); render(); apply();
+    msg("Zvuk byl moc silný, snížil jsem hlasitost. Pokud pískalo, zkontrolujte, že jsou sluchátka v uších.","tip");
+  }
+  diag(inDb, outDb);
 }
 
 async function keepAwake(){
   try{
-    if("wakeLock" in navigator){ wakeLock = await navigator.wakeLock.request("screen"); return; }
+    if("wakeLock" in navigator){ wakeLock = await navigator.wakeLock.request("screen"); }
   }catch(e){}
-  msg("Tip: nezamykejte telefon, jinak se zvuk zastaví.","tip");
+  // Na plochu přidané aplikace na iOS do verze 18.4 displej zhasnout nechají i tak
+  if(!wakeLock || navigator.standalone) msg("Tip: nezamykejte telefon, jinak se zvuk zastaví.","tip");
 }
-document.addEventListener("visibilitychange",()=>{ if(running && document.visibilityState==="visible") keepAwake(); });
 
-// Ovládání
-$("power").addEventListener("click",()=> running ? stop() : start());
-$("vol-down").addEventListener("click",()=>{ if(S.vol>1){ S.vol--; render(); apply(); save(); } });
-$("vol-up").addEventListener("click",()=>{ if(S.vol<10){ S.vol++; render(); apply(); save(); } });
-document.querySelectorAll(".places button").forEach(b=>b.addEventListener("click",async()=>{
-  const p=PLACES[b.dataset.p], nsChanged=p.ns!==S.ns;
-  Object.assign(S,p,{place:b.dataset.p}); render(); apply(); save();
-  if(running && nsChanged){ try{ await openMic(); }catch(e){} }
-}));
-["speech","treble","hp","bal"].forEach(id=>$(id).addEventListener("input",e=>{
-  S[id]=Number(e.target.value); render(); apply(); save();
-}));
-$("ns").addEventListener("change",async e=>{ S.ns=e.target.checked; save(); if(running){ try{ await openMic(); }catch(err){} } });
-$("mic").addEventListener("change",async e=>{ S.mic=e.target.value; save(); if(running){ try{ await openMic(); }catch(err){ msg("Tento mikrofon nejde použít.","err"); } } });
-$("reset").addEventListener("click",()=>{ S={...DEFAULTS}; save(); render(); apply(); });
-if(navigator.mediaDevices && navigator.mediaDevices.addEventListener) navigator.mediaDevices.addEventListener("devicechange",listMics);
+document.addEventListener("visibilitychange", () => {
+  if(document.visibilityState === "visible" && running){
+    healthCheck();
+    if(running){ wakeLock = null; keepAwake(); } // zámek obrazovky se při skrytí sám uvolní
+  }
+});
 
-render(); listMics();
+// ---------- Zkušební tón ----------
+async function testTone(){
+  try{
+    const own = !(running && ctx);
+    if(own && navigator.audioSession){ try{ navigator.audioSession.type = "playback"; }catch(e){} }
+    const c = own ? new AC() : ctx;
+    await c.resume();
+    const o = new OscillatorNode(c,{frequency:880}), g = new GainNode(c,{gain:0});
+    o.connect(g); g.connect(c.destination);
+    const t = c.currentTime;
+    g.gain.setTargetAtTime(0.25, t, 0.01); g.gain.setTargetAtTime(0, t+0.7, 0.03);
+    o.start(t); o.stop(t+0.9);
+    o.onended = () => {
+      if(own){ c.close().catch(()=>{}); if(navigator.audioSession && !running){ try{ navigator.audioSession.type = "auto"; }catch(e){} } }
+    };
+  }catch(e){ fail(e,"zkušební tón"); msg("Zkušební tón nejde přehrát.","err"); }
+}
+
+// ---------- Diagnostika pro pomocníka ----------
+function diag(inDb, outDb){
+  const el = $("diag"); if(!el) return;
+  const tr = stream && stream.getAudioTracks()[0];
+  let st = {}; try{ st = tr && tr.getSettings ? tr.getSettings() : {}; }catch(e){}
+  const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) && navigator.userAgent.match(/OS ([\d_]+)/);
+  const f = v => v === undefined ? "?" : Math.round(v) + " dB";
+  el.textContent = [
+    "Stav: " + (busy ? "zapíná se" : running ? "zapnuto" : "vypnuto"),
+    "Mikrofon: " + (tr ? (tr.label || "?") + " | " + tr.readyState + (tr.muted ? " | ZTLUMENÝ" : "") : "není"),
+    "Vzorkování mikrofon/výstup: " + (st.sampleRate || "?") + " / " + (ctx ? ctx.sampleRate : "?") + " Hz",
+    "Zvuk: " + (ctx ? ctx.state + " | čas " + ctx.currentTime.toFixed(1) + " s | buffer " + Math.round((ctx.baseLatency||0)*1000) + " ms" : "vypnuto"),
+    running ? "Hladina vstup/výstup: " + f(inDb) + " / " + f(outDb) : "",
+    "Potlačení šumu: " + (NS_SUPPORTED ? (S.ns ? "zapnuto" : "vypnuto") : "nepodporováno"),
+    "Z plochy: " + (navigator.standalone ? "ano" : "ne") + (navigator.audioSession ? " | audioSession: " + navigator.audioSession.type : ""),
+    ios ? "iOS " + ios[1].replace(/_/g,".") : "Systém: " + navigator.platform,
+    lastError ? "Poslední chyba: " + lastError : ""
+  ].filter(Boolean).join("\n");
+}
+
+// ---------- Ovládání ----------
+$("power").addEventListener("click", () => { if(busy) return; running ? stop() : start(); });
+$("vol-down").addEventListener("click", () => { if(S.vol>1){ S.vol--; render(); apply(); save(); } });
+$("vol-up").addEventListener("click", () => { if(S.vol<10){ S.vol++; render(); apply(); save(); } });
+document.querySelectorAll(".places button").forEach(b => b.addEventListener("click", () => {
+  const p = PLACES[b.dataset.p], nsChanged = p.ns !== S.ns;
+  Object.assign(S, p, {place:b.dataset.p}); render(); apply(); save();
+  if(nsChanged) applyNoise();
+}));
+["speech","treble","hp","bal"].forEach(id => $(id).addEventListener("input", e => {
+  S[id] = Number(e.target.value); render(); apply(); save();
+}));
+$("ns").addEventListener("change", e => { S.ns = e.target.checked; save(); applyNoise(); });
+$("mic").addEventListener("change", e => { S.mic = e.target.value; save(); switchMic(); });
+$("tone").addEventListener("click", testTone);
+$("reset").addEventListener("click", () => {
+  const micChanged = S.mic !== "", nsChanged = S.ns !== DEFAULTS.ns;
+  S = {...DEFAULTS}; save(); render(); apply();
+  if(micChanged) switchMic(); else if(nsChanged) applyNoise();
+});
+if(navigator.mediaDevices && navigator.mediaDevices.addEventListener) navigator.mediaDevices.addEventListener("devicechange", listMics);
+
+render(); listMics(); diag();
+
 </script>
 </body>
 </html>
